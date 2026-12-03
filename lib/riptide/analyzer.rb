@@ -4,6 +4,12 @@ module Riptide
   # Works out what changed in a file since a recorded version of it, once
   # per version however many tests depended on it.
   class Analyzer
+    # Asked straight of Module, so a module that forwards what it's asked,
+    # like a Rails deprecated constant, answers for itself and doesn't warn.
+    SINGLETON = Module.instance_method(:singleton_class?)
+    BELOW = Module.instance_method(:<=)
+    IS_A = Kernel.instance_method(:is_a?)
+
     # +blobs+ returns a recorded version's content, or nil when this
     # repository doesn't have it. +load_facts+ returns a version's load
     # facts, or nil.
@@ -66,9 +72,9 @@ module Riptide
         takes_over?(target, owner, method_name, after: target)
       else
         includers = ObjectSpace.each_object(Module).flat_map do |mod|
-          next [] if mod.equal?(owner) || mod.singleton_class?
+          next [] if owner.equal?(mod) || SINGLETON.bind_call(mod)
 
-          [(mod if mod.ancestors.include?(owner)), (mod.singleton_class if mod.is_a?(owner))].compact
+          [(mod if BELOW.bind_call(mod, owner)), (mod.singleton_class if IS_A.bind_call(mod, owner))].compact
         end
         includers.empty? || includers.any? { |target| takes_over?(target, Tracer.attached(target), method_name, after: owner) }
       end

@@ -45,10 +45,15 @@ module Riptide
       pid = fork do
         reader.close
         writer.write(Marshal.dump(run_scenario(**options)))
-        exit!(0)
+        status = 0
       rescue Exception => e
         writer.write(Marshal.dump(e.full_message))
-        exit!(1)
+        status = 1
+      ensure
+        # exit! skips flushing, and what a scenario prints belongs to the test.
+        $stdout.flush
+        $stderr.flush
+        exit!(status)
       end
       writer.close
       result = Marshal.load(reader.read)
@@ -448,6 +453,30 @@ module Riptide
     def test_a_new_concern_method_nothing_else_defines_skips_it
       assert_skipped scenario(files: { "app/auditable.rb" => "module Auditable\n  def audited? = true\nend\n", "app/card.rb" => "class Card\n  include Auditable\n  def label = \"a\"\nend\n" },
                               body: -> { Card.new.label }, edits: { "app/auditable.rb" => "module Auditable\n  def audited? = true\n\n  def brand_new_thing = 1\nend\n" })
+    end
+
+    # Rails keeps a renamed constant around as a module that warns on any
+    # call and passes it on to the new one.
+    def deprecated_constant(_)
+      proxy = Class.new(Module) do
+        instance_methods.each { |m| undef_method m unless /^__|^object_id$/.match?(m) }
+
+        def method_missing(...)
+          $stderr.puts("DEPRECATION WARNING: OldComparable is deprecated")
+          Comparable.__send__(...)
+        end
+      end
+      Object.const_set(:OldComparable, proxy.new)
+    end
+
+    def test_a_new_concern_method_leaves_deprecated_constants_quiet
+      _, err = capture_subprocess_io do
+        assert_skipped scenario(files: { "app/auditable.rb" => "module Auditable\n  def audited? = true\nend\n", "app/card.rb" => "class Card\n  include Auditable\n  def label = \"a\"\nend\n" },
+                                body: -> { Card.new.label }, before_record: method(:deprecated_constant),
+                                edits: { "app/auditable.rb" => "module Auditable\n  def audited? = true\n\n  def brand_new_thing = 1\nend\n" })
+      end
+
+      assert_empty err
     end
 
     def test_a_new_test_beside_the_recorded_one_skips_it
