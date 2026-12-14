@@ -10,9 +10,8 @@
 // Every in-scope line, method entry and block entry goes to load facts while
 // its thread is inside a class body, or else to the innermost open window: a
 // test's, a test class's, or the process's, which is always open and is all
-// there is at boot. A line that only defines a method doesn't go to a window:
-// defining a method isn't running it, and a test depends on a method once it
-// calls it.
+// there is at boot. A line that only defines a method doesn't go to a
+// window, since defining a method doesn't run it. The call does.
 //
 // A test's body runs in windows of its own, one per top-level statement. The
 // hook switches them when the test method itself reaches a line in another
@@ -57,9 +56,8 @@
 // Words per instruction, by opcode.
 extern const uint8_t rb_vm_insn_len_info[];
 
-// What a line that only defines a method runs: the def, self for a def on
-// self, its name as the def's value, and the pop or leave after it. -1 on a
-// Ruby without one.
+// What a line that only defines a method compiles to. Anything else on the
+// line runs code. -1 means this Ruby doesn't have the instruction.
 static long definemethod_insn = -1;
 static long definesmethod_insn = -1;
 static long putself_insn = -1;
@@ -125,7 +123,7 @@ typedef struct {
     int *line;
     rb_event_flag_t *events;       // everything the VM has at the pc, not just ours
     VALUE *plain;                  // the instruction untraced, or 0 for a probe that stays armed
-    unsigned char *defines;        // a line probe on a line that only defines methods
+    unsigned char *defines;        // set when the probe's line only defines methods
 } probes_t;
 
 // Line probes that went off, to turn back on when the next test starts.
@@ -580,10 +578,10 @@ find_probes(const rb_iseq_t *iseq)
     probes->plain = ALLOC_N(VALUE, info_size);
     probes->defines = ZALLOC_N(unsigned char, info_size);
     unsigned int capacity = info_size;
-    // The line probe of the line so far, or -1 once the line runs something
-    // besides a def, and the name of the last def on it.
+    // The current line's probe, or -1 once the line does more than define
+    // methods.
     long line_probe = -1;
-    VALUE defined = Qundef;
+    VALUE defined = Qundef;  // the name of the last def on the line
 
     unsigned int *positions = info_size > 1 ? info_positions(body) : NULL;
     int had_original = ISEQ_ORIGINAL_ISEQ(iseq) != NULL;

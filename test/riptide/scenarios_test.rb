@@ -292,8 +292,8 @@ module Riptide
       assert_selected scenario(files: { "test/support/mixed.rb" => seed }, test_source: "$seeded", edits: { "test/support/mixed.rb" => seed.sub("10", "20") })
     end
 
-    # A support file's helpers load at boot, but only the tests that call
-    # one depend on it.
+    # Support file helpers load at boot, but editing one should only pick up
+    # the tests that call it.
     SUPPORT = "def card_label\n  \"a\"\nend\n\ndef short_label = \"a\"\n"
 
     def test_a_support_helper_the_test_calls
