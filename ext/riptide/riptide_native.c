@@ -10,7 +10,9 @@
 // Every in-scope line, method entry and block entry goes to load facts while
 // its thread is inside a class body, or else to the innermost open window: a
 // test's, a test class's, or the process's, which is always open and is all
-// there is at boot.
+// there is at boot. A line that only defines a method doesn't go to a window:
+// defining a method isn't running it, and a test depends on a method once it
+// calls it.
 //
 // A test's body runs in windows of its own, one per top-level statement. The
 // hook switches them when the test method itself reaches a line in another
@@ -54,6 +56,17 @@
 
 // Words per instruction, by opcode.
 extern const uint8_t rb_vm_insn_len_info[];
+
+// What a line that only defines a method runs: the def, self for a def on
+// self, its name as the def's value, and the pop or leave after it. -1 on a
+// Ruby without one.
+static long definemethod_insn = -1;
+static long definesmethod_insn = -1;
+static long putself_insn = -1;
+static long putobject_insn = -1;
+static long pop_insn = -1;
+static long leave_insn = -1;
+static long nop_insn = -1;
 
 static VALUE mRiptide;
 static VALUE mTracer;
@@ -112,6 +125,7 @@ typedef struct {
     int *line;
     rb_event_flag_t *events;       // everything the VM has at the pc, not just ours
     VALUE *plain;                  // the instruction untraced, or 0 for a probe that stays armed
+    unsigned char *defines;        // a line probe on a line that only defines methods
 } probes_t;
 
 // Line probes that went off, to turn back on when the next test starts.
@@ -437,7 +451,7 @@ hook(VALUE data, rb_trace_arg_t *arg)
         }
     }
 
-    record_window(probes->relative, line);
+    if (!(event == RUBY_EVENT_LINE && probes->defines[i])) record_window(probes->relative, line);
     // A method that comes in later anywhere in the receiver's ancestry can
     // take this call over, so the receiver's class counts, not just where the
     // method lives. A class method's receiver is the class itself, whose
@@ -466,12 +480,27 @@ current_ractor(void)
     return ((rb_thread_t *)RTYPEDDATA_GET_DATA(rb_thread_current()))->ractor;
 }
 
+static long
+opcode(const char *name)
+{
+    VALUE names = rb_const_get(rb_const_get(rb_cObject, rb_intern("RubyVM")), rb_intern("INSTRUCTION_NAMES"));
+    VALUE found = rb_funcall(names, rb_intern("index"), 1, rb_str_new_cstr(name));
+    return NIL_P(found) ? -1 : NUM2LONG(found);
+}
+
 static VALUE
 tracer_install(VALUE self)
 {
     (void)self;
     if (installed) rb_raise(rb_eRuntimeError, "Riptide::Tracer is already installed");
 
+    definemethod_insn = opcode("definemethod");
+    definesmethod_insn = opcode("definesmethod");
+    putself_insn = opcode("putself");
+    putobject_insn = opcode("putobject");
+    pop_insn = opcode("pop");
+    leave_insn = opcode("leave");
+    nop_insn = opcode("nop");
     installed = 1;
     return Qnil;
 }
@@ -529,6 +558,7 @@ free_probes(probes_t *probes)
     ruby_xfree(probes->line);
     ruby_xfree(probes->events);
     ruby_xfree(probes->plain);
+    ruby_xfree(probes->defines);
     ruby_xfree(probes);
 }
 
@@ -548,7 +578,12 @@ find_probes(const rb_iseq_t *iseq)
     probes->line = ALLOC_N(int, info_size);
     probes->events = ALLOC_N(rb_event_flag_t, info_size);
     probes->plain = ALLOC_N(VALUE, info_size);
+    probes->defines = ZALLOC_N(unsigned char, info_size);
     unsigned int capacity = info_size;
+    // The line probe of the line so far, or -1 once the line runs something
+    // besides a def, and the name of the last def on it.
+    long line_probe = -1;
+    VALUE defined = Qundef;
 
     unsigned int *positions = info_size > 1 ? info_positions(body) : NULL;
     int had_original = ISEQ_ORIGINAL_ISEQ(iseq) != NULL;
@@ -557,6 +592,17 @@ find_probes(const rb_iseq_t *iseq)
     for (unsigned int pc = 0; pc < body->iseq_size; pc += rb_vm_insn_len_info[code[pc]]) {
         while (positions && entry + 1 < info_size && positions[entry + 1] <= pc) entry++;
         rb_event_flag_t events = body->insns_info.body[entry].events;
+        long insn = (long)code[pc];
+        if (events & RUBY_EVENT_LINE) {
+            if (line_probe >= 0 && defined != Qundef) probes->defines[line_probe] = 1;
+            line_probe = probes->count;
+            defined = Qundef;
+        }
+        if (line_probe >= 0) {
+            if (insn == definemethod_insn || insn == definesmethod_insn) defined = ID2SYM((ID)code[pc + 1]);
+            else if (!(insn == putself_insn || insn == pop_insn || insn == leave_insn || insn == nop_insn ||
+                       (insn == putobject_insn && defined != Qundef && code[pc + 1] == defined))) line_probe = -1;
+        }
         if (!(events & EVENTS)) continue;
 
         if (probes->count == capacity) {
@@ -565,12 +611,15 @@ find_probes(const rb_iseq_t *iseq)
             REALLOC_N(probes->line, int, capacity);
             REALLOC_N(probes->events, rb_event_flag_t, capacity);
             REALLOC_N(probes->plain, VALUE, capacity);
+            REALLOC_N(probes->defines, unsigned char, capacity);
         }
         probes->pc[probes->count] = pc;
         probes->line[probes->count] = body->insns_info.body[entry].line_no;
         probes->events[probes->count] = events;
+        probes->defines[probes->count] = 0;
         probes->count++;
     }
+    if (line_probe >= 0 && defined != Qundef) probes->defines[line_probe] = 1;
     if (!had_original) ISEQ_ORIGINAL_ISEQ_CLEAR(iseq);
     if (positions) ruby_xfree(positions);
 
