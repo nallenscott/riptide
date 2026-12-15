@@ -61,7 +61,7 @@ static VALUE mTracer;
 static VALUE stacks = Qnil;        // thread => [class, frame depth, body iseq, ...] being defined
 static long loading = 0;           // classes being defined, summed over threads
 
-static VALUE window = Qnil;        // relative path => byte map String, for the innermost window
+static VALUE window = Qnil;        // relative path => byte map String of RAN and ENTERED, for the innermost window
 static VALUE receivers = Qnil;     // class => true for each receiver of an in-scope method in it, nil in the process's
 static VALUE enclosing = Qnil;     // [[window, receivers], ...] for the windows around it, the process's first
 static VALUE last_receiver = Qnil;
@@ -87,6 +87,12 @@ static int installed = 0;
 
 #define EVENTS (RUBY_EVENT_LINE | RUBY_EVENT_CALL | RUBY_EVENT_B_CALL | RUBY_EVENT_CLASS | RUBY_EVENT_END)
 #define ENTRIES (RUBY_EVENT_CALL | RUBY_EVENT_B_CALL | RUBY_EVENT_CLASS)
+
+// What a window keeps per line: the line ran, or a method was entered
+// there. A def line runs when its file loads and the method's entry lands on
+// the same line, so they're kept apart.
+#define RAN 1
+#define ENTERED 2
 
 // Ruby keeps this one to vm_trace.c.
 typedef struct rb_event_hook_struct {
@@ -283,7 +289,7 @@ record_load(VALUE relative, VALUE owner, VALUE lineno, int called)
 }
 
 static void
-record_window(VALUE relative, long line)
+record_window(VALUE relative, long line, char how)
 {
     /* Code eval'd with a line before 1 doesn't sit on any line of the file. */
     if (line < 1) return;
@@ -306,7 +312,7 @@ record_window(VALUE relative, long line)
         rb_str_resize(last_map, grown);
         memset(RSTRING_PTR(last_map) + len, 0, grown - len);
     }
-    RSTRING_PTR(last_map)[line] = 1;
+    RSTRING_PTR(last_map)[line] |= how;
 }
 
 static long
@@ -437,7 +443,7 @@ hook(VALUE data, rb_trace_arg_t *arg)
         }
     }
 
-    record_window(probes->relative, line);
+    record_window(probes->relative, line, event == RUBY_EVENT_CALL ? ENTERED : RAN);
     // A method that comes in later anywhere in the receiver's ancestry can
     // take this call over, so the receiver's class counts, not just where the
     // method lives. A class method's receiver is the class itself, whose
@@ -693,17 +699,32 @@ tracer_open_window(VALUE self)
     return Qnil;
 }
 
+// Adds a file's lines to the first hash in +found+, and the ones a method
+// was entered at to the second.
 static int
-collect_lines(VALUE relative, VALUE map, VALUE result)
+collect_lines(VALUE relative, VALUE map, VALUE found)
 {
     const char *bytes = RSTRING_PTR(map);
     long len = RSTRING_LEN(map);
     VALUE lines = rb_ary_new();
+    VALUE entries = rb_ary_new();
     for (long i = 0; i < len; i++) {
         if (bytes[i]) rb_ary_push(lines, LONG2FIX(i));
+        if (bytes[i] & ENTERED) rb_ary_push(entries, LONG2FIX(i));
     }
-    rb_hash_aset(result, relative, lines);
+    rb_hash_aset(RARRAY_AREF(found, 0), relative, lines);
+    if (RARRAY_LEN(entries) > 0) rb_hash_aset(RARRAY_AREF(found, 1), relative, entries);
     return ST_CONTINUE;
+}
+
+// [{ relative path => [line, ...] }, { relative path => [line, ...] }] for a
+// window's byte maps: every line, then the lines a method was entered at.
+static VALUE
+lines_of(VALUE maps)
+{
+    VALUE found = rb_assoc_new(rb_hash_new(), rb_hash_new());
+    rb_hash_foreach(maps, collect_lines, found);
+    return found;
 }
 
 // Splits the innermost window, a test's, by the statements of +iseqw+, the
@@ -730,17 +751,16 @@ tracer_open_body(VALUE self, VALUE iseqw, VALUE starts)
 static int
 collect_statement(VALUE start, VALUE entry, VALUE result)
 {
-    VALUE lines = rb_hash_new();
-    rb_hash_foreach(RARRAY_AREF(entry, 0), collect_lines, lines);
+    VALUE found = lines_of(RARRAY_AREF(entry, 0));
     VALUE seen = RARRAY_AREF(entry, 1);
-    rb_hash_aset(result, start, rb_ary_new_from_args(3, lines, rb_funcall(seen, rb_intern("keys"), 0),
+    rb_hash_aset(result, start, rb_ary_new_from_args(4, RARRAY_AREF(found, 0), RARRAY_AREF(found, 1), rb_funcall(seen, rb_intern("keys"), 0),
                                                      rb_hash_lookup2(body_times, start, DBL2NUM(0.0))));
     return ST_CONTINUE;
 }
 
-// { statement's first line => [{ relative path => [line, ...] }, [receiver
-// class, ...], seconds] } since the body opened, or nil when none was. Lines
-// go to the test's window again.
+// { statement's first line => [{ relative path => [line, ...] }, entries
+// the same way, [receiver class, ...], seconds] } since the body opened, or
+// nil when none was. Lines go to the test's window again.
 static VALUE
 close_body(void)
 {
@@ -779,14 +799,14 @@ tracer_statement(VALUE self)
     return body_iseq ? statement : Qnil;
 }
 
-// [{ relative path => [line, ...] }, [receiver class, ...]] for the
-// innermost window.
+// [{ relative path => [line, ...] }, entries the same way, [receiver class,
+// ...]] for the innermost window.
 static VALUE
 contents(void)
 {
-    VALUE lines = rb_hash_new();
-    rb_hash_foreach(window, collect_lines, lines);
-    return rb_assoc_new(lines, NIL_P(receivers) ? rb_ary_new() : rb_funcall(receivers, rb_intern("keys"), 0));
+    VALUE found = lines_of(window);
+    return rb_ary_new_from_args(3, RARRAY_AREF(found, 0), RARRAY_AREF(found, 1),
+                                NIL_P(receivers) ? rb_ary_new() : rb_funcall(receivers, rb_intern("keys"), 0));
 }
 
 static VALUE

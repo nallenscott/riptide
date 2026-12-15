@@ -247,7 +247,7 @@ module Riptide
       self.class.scoped
       Collectors.install(TRACE_ROOT)
       inputs = Inputs.new(layout: Layout.new(root: TRACE_ROOT), files: Git.new(TRACE_ROOT).files)
-      Recorder.new(store: @store, inputs: inputs, process: ->(trace, window) { inputs.for_process(trace.lines, window.tables) })
+      Recorder.new(store: @store, inputs: inputs, process: ->(trace, window) { inputs.for_process(trace, window.tables) })
     end
 
     def installed(recorder)

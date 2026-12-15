@@ -226,19 +226,32 @@ module Riptide
     # from sharing a set. They move from +traces+ to the test's +traced+
     # window, so what the run depends on stays the same.
     def keep_own_lines(traced, traces, (file, range))
-      own = []
+      own_lines = []
+      own_entries = []
       traces.transform_values! do |statement|
-        lines = statement.trace.lines
-        next statement unless lines.key?(file)
+        trace = statement.trace
+        next statement unless trace.lines.key?(file)
 
-        mine, rest = lines[file].partition { |line| range.cover?(line) }
-        own.concat(mine)
-        kept = rest.empty? ? lines.except(file) : lines.merge(file => rest)
-        Tracer::Statement.new(Tracer::Trace.new(kept, statement.trace.receivers), statement.seconds)
+        lines = split_own(trace.lines, file, range, own_lines)
+        entries = split_own(trace.entries, file, range, own_entries)
+        Tracer::Statement.new(Tracer::Trace.new(lines, entries, trace.receivers), statement.seconds)
       end
-      return traced if own.empty?
+      return traced if own_lines.empty?
 
-      Tracer::Trace.new(traced.lines.merge(file => (traced.lines.fetch(file, []) | own).sort), traced.receivers)
+      Tracer::Trace.new(add_own(traced.lines, file, own_lines), add_own(traced.entries, file, own_entries), traced.receivers)
+    end
+
+    # +lines+ without +file+'s lines in +range+, which go to +own+.
+    def split_own(lines, file, range, own)
+      return lines unless lines.key?(file)
+
+      mine, rest = lines[file].partition { |line| range.cover?(line) }
+      own.concat(mine)
+      rest.empty? ? lines.except(file) : lines.merge(file => rest)
+    end
+
+    def add_own(lines, file, own)
+      own.empty? ? lines : lines.merge(file => (lines.fetch(file, []) | own).sort)
     end
 
     # [line, set id, ms, compared, wrote, reads] per statement that ran, in
@@ -252,7 +265,7 @@ module Riptide
       starts.each_with_index.map do |start, position|
         statement = traces[start]
         window = collected[start]&.first || Collectors::NOTHING
-        files, used = @inputs.reached(statement&.trace || Tracer::Trace.new({}, []), window)
+        files, used = @inputs.reached(statement&.trace || Tracer::Trace.new({}, {}, []), window)
         owners.merge(used)
         flow = flows[position]
         seen = flow.counted | flow.loaded.map(&:first)

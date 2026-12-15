@@ -277,6 +277,35 @@ module Riptide
       refute_empty outcome.reasons
     end
 
+    def test_a_top_level_method_that_seeds_state_at_boot
+      seed = "def seed_value\n  10\nend\nTOP_SEEDED = seed_value\n"
+      assert_selected scenario(files: { "test/support/top_seed.rb" => seed }, test_source: "TOP_SEEDED", edits: { "test/support/top_seed.rb" => seed.sub("10", "20") })
+    end
+
+    def test_boot_state_on_a_line_with_a_def_before_it
+      seed = "$seeded = 10; def unused_helper = 1\n"
+      assert_selected scenario(files: { "test/support/mixed.rb" => seed }, test_source: "$seeded", edits: { "test/support/mixed.rb" => seed.sub("10", "20") })
+    end
+
+    def test_boot_state_on_a_line_with_a_def_after_it
+      seed = "def unused_helper = 1; $seeded = 10\n"
+      assert_selected scenario(files: { "test/support/mixed.rb" => seed }, test_source: "$seeded", edits: { "test/support/mixed.rb" => seed.sub("10", "20") })
+    end
+
+    # Support file helpers load at boot, but editing one should only pick up
+    # the tests that call it.
+    SUPPORT = "def card_label\n  \"a\"\nend\n\ndef short_label = \"a\"\n"
+
+    def test_a_support_helper_the_test_calls
+      assert_selected scenario(files: { "test/support/labels.rb" => SUPPORT }, test_source: "card_label",
+                               edits: { "test/support/labels.rb" => SUPPORT.sub("  \"a\"", "  \"b\"") })
+    end
+
+    def test_a_one_line_support_helper_the_test_calls
+      assert_selected scenario(files: { "test/support/labels.rb" => SUPPORT }, test_source: "short_label",
+                               edits: { "test/support/labels.rb" => SUPPORT.sub("= \"a\"", "= \"b\"") })
+    end
+
     def test_an_assertion_added_to_the_test_itself
       source = "class CardTest\n  def test_total\n    total = 1 + 1\n    total == 2\n  end\nend\n"
       assert_selected scenario(files: { "test/card_test.rb" => source }, body: -> { CardTest.new.test_total },
@@ -448,6 +477,23 @@ module Riptide
       outcome = scenario(files: { "app/pair.rb" => pair }, body: -> { Pair.new.left }, edits: { "app/pair.rb" => pair.sub("    2\n", "    3\n") })
 
       assert_empty outcome.reasons
+    end
+
+    def test_editing_a_support_helper_the_test_never_called_skips_it
+      assert_skipped scenario(files: { "test/support/labels.rb" => SUPPORT }, test_source: "card_label",
+                              edits: { "test/support/labels.rb" => SUPPORT.sub("= \"a\"", "= \"b\"") })
+    end
+
+    def test_editing_a_struct_method_the_test_never_called_skips_it
+      pair = "LabelPair = Struct.new(:left) do\n  def right\n    2\n  end\nend\n"
+      assert_skipped scenario(files: { "test/support/label_pair.rb" => pair }, test_source: "LabelPair.new(1).left",
+                              edits: { "test/support/label_pair.rb" => pair.sub("    2\n", "    3\n") })
+    end
+
+    def test_editing_a_struct_class_method_the_test_never_called_skips_it
+      pair = "LabelPair = Struct.new(:left) do\n  def self.build\n    new(2)\n  end\nend\n"
+      assert_skipped scenario(files: { "test/support/label_pair.rb" => pair }, test_source: "LabelPair.new(1).left",
+                              edits: { "test/support/label_pair.rb" => pair.sub("new(2)", "new(3)") })
     end
 
     def test_a_new_concern_method_nothing_else_defines_skips_it
