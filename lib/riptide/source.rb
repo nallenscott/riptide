@@ -56,14 +56,17 @@ module Riptide
       @bodies = Hash.new(0)
       @lines = text.lines
       @references = Hash.new { |h, k| h[k] = [] }
+      @spans = {}
       @significant = significant_lines(text, result)
       @statements = {}
+      @lone_defs = Set.new
 
       walk_program(result.value)
       collect_statements(result.value)
       collect_references(result.value, [])
       magic_comments(result)
       @lines = nil
+      @spans = nil
     end
 
     # The top-level statements of the body of a method or block that starts
@@ -94,6 +97,12 @@ module Riptide
 
     def references_at(line)
       @references.fetch(line, [])
+    end
+
+    # Whether +line+ starts a def and has no other code on it, so running
+    # it only defines the method.
+    def defines_only?(line)
+      @lone_defs.include?(line)
     end
 
     # Whether +name+ is defined once here. When it's defined twice the last
@@ -155,7 +164,11 @@ module Riptide
           break
         end
         last = location.end_column.zero? && location.end_line > location.start_line ? location.end_line - 1 : location.end_line
-        (location.start_line..last).each { |line| lines << line }
+        (location.start_line..last).each do |line|
+          lines << line
+          first, final = @spans[line]
+          @spans[line] = [[first, location.start_offset].compact.min, [final, location.end_offset].compact.max]
+        end
       end
       lines
     end
@@ -371,6 +384,13 @@ module Riptide
       line = statement.location.start_line
       mark(header, Unit.new(kind: :method_header, owner: owner, name: name, line: line))
       mark(body, Unit.new(kind: :method_body, owner: owner, name: name, line: line))
+      @lone_defs << node.location.start_line if alone?(node)
+    end
+
+    # Whether every token on the line +node+ starts on is part of it.
+    def alone?(node)
+      first, final = @spans[node.location.start_line]
+      first >= node.location.start_offset && final <= node.location.end_offset
     end
 
     def digest_of(lines)

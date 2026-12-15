@@ -10,8 +10,7 @@
 // Every in-scope line, method entry and block entry goes to load facts while
 // its thread is inside a class body, or else to the innermost open window: a
 // test's, a test class's, or the process's, which is always open and is all
-// there is at boot. A line that only defines a method doesn't go to a
-// window, since defining a method doesn't run it. The call does.
+// there is at boot.
 //
 // A test's body runs in windows of its own, one per top-level statement. The
 // hook switches them when the test method itself reaches a line in another
@@ -56,23 +55,13 @@
 // Words per instruction, by opcode.
 extern const uint8_t rb_vm_insn_len_info[];
 
-// What a line that only defines a method compiles to. Anything else on the
-// line runs code. -1 means this Ruby doesn't have the instruction.
-static long definemethod_insn = -1;
-static long definesmethod_insn = -1;
-static long putself_insn = -1;
-static long putobject_insn = -1;
-static long pop_insn = -1;
-static long leave_insn = -1;
-static long nop_insn = -1;
-
 static VALUE mRiptide;
 static VALUE mTracer;
 
 static VALUE stacks = Qnil;        // thread => [class, frame depth, body iseq, ...] being defined
 static long loading = 0;           // classes being defined, summed over threads
 
-static VALUE window = Qnil;        // relative path => byte map String, for the innermost window
+static VALUE window = Qnil;        // relative path => byte map String of RAN and ENTERED, for the innermost window
 static VALUE receivers = Qnil;     // class => true for each receiver of an in-scope method in it, nil in the process's
 static VALUE enclosing = Qnil;     // [[window, receivers], ...] for the windows around it, the process's first
 static VALUE last_receiver = Qnil;
@@ -99,6 +88,12 @@ static int installed = 0;
 #define EVENTS (RUBY_EVENT_LINE | RUBY_EVENT_CALL | RUBY_EVENT_B_CALL | RUBY_EVENT_CLASS | RUBY_EVENT_END)
 #define ENTRIES (RUBY_EVENT_CALL | RUBY_EVENT_B_CALL | RUBY_EVENT_CLASS)
 
+// What a window keeps per line: the line ran, or a method was entered
+// there. A def line runs when its file loads and the method's entry lands on
+// the same line, so they're kept apart.
+#define RAN 1
+#define ENTERED 2
+
 // Ruby keeps this one to vm_trace.c.
 typedef struct rb_event_hook_struct {
     rb_event_hook_flag_t hook_flags;
@@ -123,7 +118,6 @@ typedef struct {
     int *line;
     rb_event_flag_t *events;       // everything the VM has at the pc, not just ours
     VALUE *plain;                  // the instruction untraced, or 0 for a probe that stays armed
-    unsigned char *defines;        // set when the probe's line only defines methods
 } probes_t;
 
 // Line probes that went off, to turn back on when the next test starts.
@@ -295,7 +289,7 @@ record_load(VALUE relative, VALUE owner, VALUE lineno, int called)
 }
 
 static void
-record_window(VALUE relative, long line)
+record_window(VALUE relative, long line, char how)
 {
     /* Code eval'd with a line before 1 doesn't sit on any line of the file. */
     if (line < 1) return;
@@ -318,7 +312,7 @@ record_window(VALUE relative, long line)
         rb_str_resize(last_map, grown);
         memset(RSTRING_PTR(last_map) + len, 0, grown - len);
     }
-    RSTRING_PTR(last_map)[line] = 1;
+    RSTRING_PTR(last_map)[line] |= how;
 }
 
 static long
@@ -449,7 +443,7 @@ hook(VALUE data, rb_trace_arg_t *arg)
         }
     }
 
-    if (!(event == RUBY_EVENT_LINE && probes->defines[i])) record_window(probes->relative, line);
+    record_window(probes->relative, line, event == RUBY_EVENT_CALL ? ENTERED : RAN);
     // A method that comes in later anywhere in the receiver's ancestry can
     // take this call over, so the receiver's class counts, not just where the
     // method lives. A class method's receiver is the class itself, whose
@@ -478,27 +472,12 @@ current_ractor(void)
     return ((rb_thread_t *)RTYPEDDATA_GET_DATA(rb_thread_current()))->ractor;
 }
 
-static long
-opcode(const char *name)
-{
-    VALUE names = rb_const_get(rb_const_get(rb_cObject, rb_intern("RubyVM")), rb_intern("INSTRUCTION_NAMES"));
-    VALUE found = rb_funcall(names, rb_intern("index"), 1, rb_str_new_cstr(name));
-    return NIL_P(found) ? -1 : NUM2LONG(found);
-}
-
 static VALUE
 tracer_install(VALUE self)
 {
     (void)self;
     if (installed) rb_raise(rb_eRuntimeError, "Riptide::Tracer is already installed");
 
-    definemethod_insn = opcode("definemethod");
-    definesmethod_insn = opcode("definesmethod");
-    putself_insn = opcode("putself");
-    putobject_insn = opcode("putobject");
-    pop_insn = opcode("pop");
-    leave_insn = opcode("leave");
-    nop_insn = opcode("nop");
     installed = 1;
     return Qnil;
 }
@@ -556,7 +535,6 @@ free_probes(probes_t *probes)
     ruby_xfree(probes->line);
     ruby_xfree(probes->events);
     ruby_xfree(probes->plain);
-    ruby_xfree(probes->defines);
     ruby_xfree(probes);
 }
 
@@ -576,12 +554,7 @@ find_probes(const rb_iseq_t *iseq)
     probes->line = ALLOC_N(int, info_size);
     probes->events = ALLOC_N(rb_event_flag_t, info_size);
     probes->plain = ALLOC_N(VALUE, info_size);
-    probes->defines = ZALLOC_N(unsigned char, info_size);
     unsigned int capacity = info_size;
-    // The current line's probe, or -1 once the line does more than define
-    // methods.
-    long line_probe = -1;
-    VALUE defined = Qundef;  // the name of the last def on the line
 
     unsigned int *positions = info_size > 1 ? info_positions(body) : NULL;
     int had_original = ISEQ_ORIGINAL_ISEQ(iseq) != NULL;
@@ -590,17 +563,6 @@ find_probes(const rb_iseq_t *iseq)
     for (unsigned int pc = 0; pc < body->iseq_size; pc += rb_vm_insn_len_info[code[pc]]) {
         while (positions && entry + 1 < info_size && positions[entry + 1] <= pc) entry++;
         rb_event_flag_t events = body->insns_info.body[entry].events;
-        long insn = (long)code[pc];
-        if (events & RUBY_EVENT_LINE) {
-            if (line_probe >= 0 && defined != Qundef) probes->defines[line_probe] = 1;
-            line_probe = probes->count;
-            defined = Qundef;
-        }
-        if (line_probe >= 0) {
-            if (insn == definemethod_insn || insn == definesmethod_insn) defined = ID2SYM((ID)code[pc + 1]);
-            else if (!(insn == putself_insn || insn == pop_insn || insn == leave_insn || insn == nop_insn ||
-                       (insn == putobject_insn && defined != Qundef && code[pc + 1] == defined))) line_probe = -1;
-        }
         if (!(events & EVENTS)) continue;
 
         if (probes->count == capacity) {
@@ -609,15 +571,12 @@ find_probes(const rb_iseq_t *iseq)
             REALLOC_N(probes->line, int, capacity);
             REALLOC_N(probes->events, rb_event_flag_t, capacity);
             REALLOC_N(probes->plain, VALUE, capacity);
-            REALLOC_N(probes->defines, unsigned char, capacity);
         }
         probes->pc[probes->count] = pc;
         probes->line[probes->count] = body->insns_info.body[entry].line_no;
         probes->events[probes->count] = events;
-        probes->defines[probes->count] = 0;
         probes->count++;
     }
-    if (line_probe >= 0 && defined != Qundef) probes->defines[line_probe] = 1;
     if (!had_original) ISEQ_ORIGINAL_ISEQ_CLEAR(iseq);
     if (positions) ruby_xfree(positions);
 
@@ -740,17 +699,32 @@ tracer_open_window(VALUE self)
     return Qnil;
 }
 
+// Adds a file's lines to the first hash in +found+, and the ones a method
+// was entered at to the second.
 static int
-collect_lines(VALUE relative, VALUE map, VALUE result)
+collect_lines(VALUE relative, VALUE map, VALUE found)
 {
     const char *bytes = RSTRING_PTR(map);
     long len = RSTRING_LEN(map);
     VALUE lines = rb_ary_new();
+    VALUE entries = rb_ary_new();
     for (long i = 0; i < len; i++) {
         if (bytes[i]) rb_ary_push(lines, LONG2FIX(i));
+        if (bytes[i] & ENTERED) rb_ary_push(entries, LONG2FIX(i));
     }
-    rb_hash_aset(result, relative, lines);
+    rb_hash_aset(RARRAY_AREF(found, 0), relative, lines);
+    if (RARRAY_LEN(entries) > 0) rb_hash_aset(RARRAY_AREF(found, 1), relative, entries);
     return ST_CONTINUE;
+}
+
+// [{ relative path => [line, ...] }, { relative path => [line, ...] }] for a
+// window's byte maps: every line, then the lines a method was entered at.
+static VALUE
+lines_of(VALUE maps)
+{
+    VALUE found = rb_assoc_new(rb_hash_new(), rb_hash_new());
+    rb_hash_foreach(maps, collect_lines, found);
+    return found;
 }
 
 // Splits the innermost window, a test's, by the statements of +iseqw+, the
@@ -777,17 +751,16 @@ tracer_open_body(VALUE self, VALUE iseqw, VALUE starts)
 static int
 collect_statement(VALUE start, VALUE entry, VALUE result)
 {
-    VALUE lines = rb_hash_new();
-    rb_hash_foreach(RARRAY_AREF(entry, 0), collect_lines, lines);
+    VALUE found = lines_of(RARRAY_AREF(entry, 0));
     VALUE seen = RARRAY_AREF(entry, 1);
-    rb_hash_aset(result, start, rb_ary_new_from_args(3, lines, rb_funcall(seen, rb_intern("keys"), 0),
+    rb_hash_aset(result, start, rb_ary_new_from_args(4, RARRAY_AREF(found, 0), RARRAY_AREF(found, 1), rb_funcall(seen, rb_intern("keys"), 0),
                                                      rb_hash_lookup2(body_times, start, DBL2NUM(0.0))));
     return ST_CONTINUE;
 }
 
-// { statement's first line => [{ relative path => [line, ...] }, [receiver
-// class, ...], seconds] } since the body opened, or nil when none was. Lines
-// go to the test's window again.
+// { statement's first line => [{ relative path => [line, ...] }, entries
+// the same way, [receiver class, ...], seconds] } since the body opened, or
+// nil when none was. Lines go to the test's window again.
 static VALUE
 close_body(void)
 {
@@ -826,14 +799,14 @@ tracer_statement(VALUE self)
     return body_iseq ? statement : Qnil;
 }
 
-// [{ relative path => [line, ...] }, [receiver class, ...]] for the
-// innermost window.
+// [{ relative path => [line, ...] }, entries the same way, [receiver class,
+// ...]] for the innermost window.
 static VALUE
 contents(void)
 {
-    VALUE lines = rb_hash_new();
-    rb_hash_foreach(window, collect_lines, lines);
-    return rb_assoc_new(lines, NIL_P(receivers) ? rb_ary_new() : rb_funcall(receivers, rb_intern("keys"), 0));
+    VALUE found = lines_of(window);
+    return rb_ary_new_from_args(3, RARRAY_AREF(found, 0), RARRAY_AREF(found, 1),
+                                NIL_P(receivers) ? rb_ary_new() : rb_funcall(receivers, rb_intern("keys"), 0));
 }
 
 static VALUE

@@ -27,6 +27,24 @@ module Riptide
       assert_equal [2, 3, 4], lines.fetch(path), "the def line is the method being called"
     end
 
+    def test_a_window_tells_a_method_being_defined_from_one_being_called
+      Tracer.open_window
+      path = load_traced("window/helper.rb", <<~RUBY)
+        def tracer_window_helper
+          :helper
+        end
+      RUBY
+      defined = Tracer.close_window
+      Tracer.open_window
+      tracer_window_helper
+      called = Tracer.close_window
+
+      assert_equal [1], defined.lines.fetch(path)
+      assert_nil defined.entries[path], "defining the method doesn't enter it"
+      assert_equal [1, 2], called.lines.fetch(path)
+      assert_equal [1], called.entries.fetch(path)
+    end
+
     def test_each_statement_of_a_split_body_gets_what_it_ran
       path = load_traced("body/helpers.rb", <<~RUBY)
         module TracerBodyHelpers

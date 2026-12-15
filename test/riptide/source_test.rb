@@ -127,6 +127,15 @@ module Riptide
       assert source(text).methods.key?("Object#helper")
     end
 
+    def test_a_def_alone_on_its_line_only_defines_the_method
+      text = "def helper\n  :ok\nend\ndef short = 1 # one line\n$seeded = 10; def mixed = 1\n"
+
+      assert source(text).defines_only?(1)
+      assert source(text).defines_only?(4)
+      refute source(text).defines_only?(2)
+      refute source(text).defines_only?(5)
+    end
+
     def test_comments_and_blank_lines_belong_to_nothing
       text = "class Note\n  # why\n\n  def go\n    # inside\n    :went\n  end\nend\n"
 

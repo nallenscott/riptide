@@ -33,7 +33,7 @@ module Riptide
       fallback_patterns.flat_map { |pattern| Dir.glob(pattern, base: layout.root) }.uniq.each do |path|
         files[path] = { "sha" => inputs.sha(path), "whole" => true } if inputs.recordable?(path) && File.file?(File.join(layout.root, path))
       end
-      inputs.for_process(trace.lines, window.tables).each { |path, facets| files[path] ||= facets }
+      inputs.for_process(trace, window.tables).each { |path, facets| files[path] ||= facets }
       (window.reads.to_a + Tracer.preloaded).each do |path|
         files[path] = { "sha" => inputs.sha(path), "whole" => true } if !files.key?(path) && inputs.recordable?(path)
       end

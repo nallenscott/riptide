@@ -6,7 +6,8 @@ module Riptide
   # Process-wide tracer. Install it before the app loads so it sees every
   # class body run.
   module Tracer
-    Trace = Struct.new(:lines, :receivers)
+    # +entries+ are the lines in +lines+ a method was entered at.
+    Trace = Struct.new(:lines, :entries, :receivers)
 
     # What one statement of a test body ran, and how long it took.
     Statement = Struct.new(:trace, :seconds)
@@ -109,18 +110,16 @@ module Riptide
       # included, lands there. It keeps no receivers.
       #
       # What ran in the innermost window since it opened, as { path =>
-      # [line, ...] } and the classes of the receivers of every in-scope
-      # method called.
+      # [line, ...] }, the same for the lines a method was entered at, and
+      # the classes of the receivers of every in-scope method called.
       def close_window
-        lines, receivers = _close_window
-        Trace.new(lines, receivers)
+        Trace.new(*_close_window)
       end
 
       # What ran in the innermost window since it opened or was last drained,
       # leaving it open.
       def drain
-        lines, receivers = _drain
-        Trace.new(lines, receivers)
+        Trace.new(*_drain)
       end
 
       # Runs +body+, a test method, in a window per top-level statement, each
@@ -139,7 +138,7 @@ module Riptide
       # { statement's first line => Statement } for the statements that ran
       # since open_body, or nil when no body is open.
       def close_body
-        _close_body&.transform_values { |lines, receivers, seconds| Statement.new(Trace.new(lines, receivers), seconds) }
+        _close_body&.transform_values { |lines, entries, receivers, seconds| Statement.new(Trace.new(lines, entries, receivers), seconds) }
       end
 
       # [mtime, size] of +path+ when it was first compiled, or nil.

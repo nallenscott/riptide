@@ -55,7 +55,7 @@ module Riptide
     def record_tables(*tables, test: TEST, process: false, source_patterns: [])
       inputs = Inputs.new(layout: Layout.new(root: @root), files: Git.new(@root).files, source_patterns: source_patterns)
       if process
-        env = inputs.for_process({}, Set.new(tables))
+        env = inputs.for_process(Tracer::Trace.new({}, {}, []), Set.new(tables))
         @store.append_set(Store.set_id(env, "process"), env, scope: "process")
         @store.append_run(Store::Run.new(test: test, at: 1.0, passed: true, sets: [Store.set_id(env, "process")], inputs: {}))
       else

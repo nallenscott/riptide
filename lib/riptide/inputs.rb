@@ -66,7 +66,7 @@ module Riptide
         next unless recordable?(path)
 
         source = @layout.kind(path) == :ruby && source_for(path)
-        source ? ran(entries[path], entries, owners, numbers, source) : entries[path]["whole"] = true
+        source ? ran(entries[path], entries, owners, numbers, traced.entries.fetch(path, []), source) : entries[path]["whole"] = true
       end
       (window.classes.to_a + traced.receivers).each do |klass|
         name = Tracer.name_of(klass)
@@ -118,14 +118,15 @@ module Riptide
 
     # { path => facets } for what ran outside every test and test class,
     # boot included: the methods, blocks, constants and tables every later
-    # test in the process shares. +lines+ is { path => [line, ...] }.
-    def for_process(lines, tables)
+    # test in the process shares. +traced+ is what the process's windows
+    # gathered.
+    def for_process(traced, tables)
       entries = Hash.new { |h, path| h[path] = {} }
-      lines.each do |path, numbers|
+      traced.lines.each do |path, numbers|
         next unless recordable?(path)
 
         source = @layout.kind(path) == :ruby && source_for(path)
-        source ? ran(entries[path], entries, Set.new, numbers, source) : entries[path]["whole"] = true
+        source ? ran(entries[path], entries, Set.new, numbers, traced.entries.fetch(path, []), source) : entries[path]["whole"] = true
       end
       tables(entries, tables)
       finish(entries).merge(fixture_listings(tables))
@@ -170,7 +171,7 @@ module Riptide
       raise Stale, "#{path} changed after it loaded" unless [stat.mtime.to_r, stat.size] == compiled
     end
 
-    def ran(entry, entries, owners, numbers, source)
+    def ran(entry, entries, owners, numbers, entered, source)
       entry["lines"] = (entry["lines"] || []) | numbers.to_a
       numbers.each do |line|
         source.blocks_starting_at(line).each { |block| add(entry, "blocks", block) }
@@ -178,7 +179,10 @@ module Riptide
         next unless unit
 
         case unit.kind
-        when :method_header, :method_body then add(entry, "methods", unit.name)
+        # A def line on its own that ran without the method being entered
+        # only defined it.
+        when :method_header then add(entry, "methods", unit.name) if entered.include?(line) || !source.defines_only?(line)
+        when :method_body then add(entry, "methods", unit.name)
         when :block_body then add(entry, "blocks", unit.block)
         end
         owners.merge(source.names_for(unit.owner)) if unit.owner

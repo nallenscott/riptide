@@ -13,6 +13,7 @@ module Riptide
     def initialize(&capture)
       @capture = capture
       @lines = Hash.new { |h, path| h[path] = Set.new }
+      @entries = Hash.new { |h, path| h[path] = Set.new }
       @receivers = Set.new.compare_by_identity
       @window = Collectors::Window.blank
       @sets = nil
@@ -23,9 +24,11 @@ module Riptide
       return if trace.lines.empty? && trace.receivers.empty? && !window.gathered?
 
       grew = @window.absorb(window)
-      trace.lines.each do |path, numbers|
-        lines = @lines[path]
-        numbers.each { |number| grew = true if lines.add?(number) }
+      [[trace.lines, @lines], [trace.entries, @entries]].each do |traced, kept|
+        traced.each do |path, numbers|
+          seen = kept[path]
+          numbers.each { |number| grew = true if seen.add?(number) }
+        end
       end
       trace.receivers.each { |klass| grew = true if @receivers.add?(klass) }
       @sets = nil if grew
@@ -33,7 +36,7 @@ module Riptide
 
     # Captured again only once the scope ran something new.
     def sets
-      @sets ||= @capture.call(Tracer::Trace.new(@lines.transform_values(&:to_a), @receivers.to_a), @window)
+      @sets ||= @capture.call(Tracer::Trace.new(@lines.transform_values(&:to_a), @entries.transform_values(&:to_a), @receivers.to_a), @window)
     end
   end
 end
