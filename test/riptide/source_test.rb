@@ -128,12 +128,14 @@ module Riptide
     end
 
     def test_a_def_alone_on_its_line_only_defines_the_method
-      text = "def helper\n  :ok\nend\ndef short = 1 # one line\n$seeded = 10; def mixed = 1\n"
+      text = "def helper\n  :ok\nend\ndef short = 1 # one line\n$seeded = 10; def mixed = 1\nprivate def hidden = 1\n$seeded = 10; private def wrapped = 1\n"
 
       assert source(text).defines_only?(1)
       assert source(text).defines_only?(4)
+      assert source(text).defines_only?(6)
       refute source(text).defines_only?(2)
       refute source(text).defines_only?(5)
+      refute source(text).defines_only?(7)
     end
 
     def test_comments_and_blank_lines_belong_to_nothing
@@ -214,6 +216,11 @@ module Riptide
 
       assert_equal :method_body, source(text).unit_at(3).kind
       assert_equal ["Card#secret"], source(text).methods.keys
+
+      outside = "private def helper\n  1\nend\nPair = Struct.new(:a) do\n  private def inner\n    2\n  end\nend\n"
+      assert_equal :method_body, source(outside).unit_at(2).kind
+      assert_equal :method_body, source(outside).unit_at(6).kind
+      assert_includes source(outside).methods.keys, "Object#helper"
     end
 
     def test_a_literal_top_level_constant_is_a_constant_and_a_computed_one_is_top_level

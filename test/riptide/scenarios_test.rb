@@ -306,6 +306,18 @@ module Riptide
                                edits: { "test/support/labels.rb" => SUPPORT.sub("= \"a\"", "= \"b\"") })
     end
 
+    def test_a_private_support_helper_the_test_calls
+      helpers = "private def card_label\n  \"a\"\nend\n"
+      assert_selected scenario(files: { "test/support/labels.rb" => helpers }, test_source: "card_label",
+                               edits: { "test/support/labels.rb" => helpers.sub("  \"a\"", "  \"b\"") })
+    end
+
+    def test_a_private_struct_method_the_test_calls
+      pair = "LabelPair = Struct.new(:left) do\n  def name = right\n\n  private def right\n    2\n  end\nend\n"
+      assert_selected scenario(files: { "test/support/label_pair.rb" => pair }, test_source: "LabelPair.new(1).name",
+                               edits: { "test/support/label_pair.rb" => pair.sub("    2\n", "    3\n") })
+    end
+
     def test_an_assertion_added_to_the_test_itself
       source = "class CardTest\n  def test_total\n    total = 1 + 1\n    total == 2\n  end\nend\n"
       assert_selected scenario(files: { "test/card_test.rb" => source }, body: -> { CardTest.new.test_total },
@@ -494,6 +506,18 @@ module Riptide
       pair = "LabelPair = Struct.new(:left) do\n  def self.build\n    new(2)\n  end\nend\n"
       assert_skipped scenario(files: { "test/support/label_pair.rb" => pair }, test_source: "LabelPair.new(1).left",
                               edits: { "test/support/label_pair.rb" => pair.sub("new(2)", "new(3)") })
+    end
+
+    def test_editing_a_private_support_helper_the_test_never_called_skips_it
+      helpers = "private def card_label\n  \"a\"\nend\n\nprivate def other_label\n  \"a\"\nend\n"
+      assert_skipped scenario(files: { "test/support/labels.rb" => helpers }, test_source: "card_label",
+                              edits: { "test/support/labels.rb" => helpers.sub("other_label\n  \"a\"", "other_label\n  \"b\"") })
+    end
+
+    def test_editing_a_private_struct_method_the_test_never_called_skips_it
+      pair = "LabelPair = Struct.new(:left) do\n  private def right\n    2\n  end\nend\n"
+      assert_skipped scenario(files: { "test/support/label_pair.rb" => pair }, test_source: "LabelPair.new(1).left",
+                              edits: { "test/support/label_pair.rb" => pair.sub("    2\n", "    3\n") })
     end
 
     def test_a_new_concern_method_nothing_else_defines_skips_it
