@@ -391,8 +391,7 @@ module Riptide
       @lone_defs << node.location.start_line if alone?(node.location.start_line, statement)
     end
 
-    # Whether every token on +line+ is part of +statement+, the def or the
-    # call wrapping it, like `private def charge`.
+    # Whether every token on +line+ is part of +statement+.
     def alone?(line, statement)
       first, final = @spans[line]
       first >= statement.location.start_offset && final <= statement.location.end_offset
