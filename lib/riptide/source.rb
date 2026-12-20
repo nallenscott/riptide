@@ -202,9 +202,7 @@ module Riptide
       slots(program.statements.body, "Object").each do |statement, slot|
         case statement
         when Prism::ClassNode, Prism::ModuleNode then walk_namespace(statement, nil)
-        when Prism::DefNode then define_method(statement, "Object", statement, slot: slot)
-        when ->(node) { defines_through_call?(node) }
-          statement.arguments.arguments.grep(Prism::DefNode).each { |node| define_method(node, "Object", statement, slot: slot) }
+        when ->(node) { defines?(node) } then defs_in(statement).each { |node| define_method(node, "Object", statement, slot: slot) }
         # A literal top-level constant is read like any other. One whose
         # value ran code stays top-level, since that code ran at boot.
         when Prism::ConstantWriteNode
@@ -285,7 +283,7 @@ module Riptide
       seen = Hash.new(0)
       slot = [body]
       statements.map do |statement|
-        if statement.is_a?(Prism::DefNode) || defines_through_call?(statement)
+        if defines?(statement)
           pair = [statement, slot]
           slot = slot.take(3) + [:after]
         else
@@ -304,11 +302,8 @@ module Riptide
       when Prism::SingletonClassNode
         mark(statement.location.start_line..statement.location.start_line, Unit.new(kind: :declaration, owner: owner, line: statement.location.start_line))
         walk_body(statement.body, owner, singleton: true)
-      when Prism::DefNode
-        define_method(statement, owner, statement, singleton: singleton, slot: slot)
-      when ->(node) { defines_through_call?(node) }
-        # `private def charge` and `memoize def total` define a method too.
-        statement.arguments.arguments.grep(Prism::DefNode).each { |node| define_method(node, owner, statement, singleton: singleton, slot: slot) }
+      when ->(node) { defines?(node) }
+        defs_in(statement).each { |node| define_method(node, owner, statement, singleton: singleton, slot: slot) }
       when Prism::ConstantWriteNode, Prism::ConstantOrWriteNode, Prism::ConstantAndWriteNode, Prism::ConstantOperatorWriteNode
         define_constant(statement, owner, [owner, statement.name].compact.join("::"))
       when Prism::ConstantPathWriteNode, Prism::ConstantPathOrWriteNode, Prism::ConstantPathAndWriteNode, Prism::ConstantPathOperatorWriteNode
@@ -356,8 +351,15 @@ module Riptide
       call.is_a?(Prism::CallNode) && call.name == name && call.receiver.nil? && call.block.equal?(block)
     end
 
-    def defines_through_call?(node)
-      node.is_a?(Prism::CallNode) && node.receiver.nil? && node.block.nil? && node.arguments&.arguments&.grep(Prism::DefNode)&.any?
+    def defines?(node) = defs_in(node).any?
+
+    # The defs in +node+: itself when it's a def, or the ones a call wraps,
+    # like `private def charge` or `memoize def total`.
+    def defs_in(node)
+      return [node] if node.is_a?(Prism::DefNode)
+      return [] unless node.is_a?(Prism::CallNode) && node.receiver.nil? && node.block.nil? && node.arguments
+
+      node.arguments.arguments.grep(Prism::DefNode)
     end
 
     # +names+ is one name, or several for `LO, HI = 1, 9`, which share a
@@ -425,9 +427,7 @@ module Riptide
         includers = concern_block?(node, child, :included) || concern_block?(node, child, :prepended)
         statements.each do |inner|
           case inner
-          when Prism::DefNode then define_method(inner, constant || owner, inner, within: within, includers: includers)
-          when ->(node) { defines_through_call?(node) }
-            inner.arguments.arguments.grep(Prism::DefNode).each { |node| define_method(node, constant || owner, inner, within: within, includers: includers) }
+          when ->(node) { defines?(node) } then defs_in(inner).each { |node| define_method(node, constant || owner, inner, within: within, includers: includers) }
           when Prism::ClassNode, Prism::ModuleNode then walk_namespace(inner, owner)
           else walk_blocks(inner, owner, parent: parent, constant: constant)
           end
