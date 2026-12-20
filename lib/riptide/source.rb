@@ -203,6 +203,8 @@ module Riptide
         case statement
         when Prism::ClassNode, Prism::ModuleNode then walk_namespace(statement, nil)
         when Prism::DefNode then define_method(statement, "Object", statement, slot: slot)
+        when ->(node) { defines_through_call?(node) }
+          statement.arguments.arguments.grep(Prism::DefNode).each { |node| define_method(node, "Object", statement, slot: slot) }
         # A literal top-level constant is read like any other. One whose
         # value ran code stays top-level, since that code ran at boot.
         when Prism::ConstantWriteNode
@@ -384,13 +386,14 @@ module Riptide
       line = statement.location.start_line
       mark(header, Unit.new(kind: :method_header, owner: owner, name: name, line: line))
       mark(body, Unit.new(kind: :method_body, owner: owner, name: name, line: line))
-      @lone_defs << node.location.start_line if alone?(node)
+      @lone_defs << node.location.start_line if alone?(node.location.start_line, statement)
     end
 
-    # Whether every token on the line +node+ starts on is part of it.
-    def alone?(node)
-      first, final = @spans[node.location.start_line]
-      first >= node.location.start_offset && final <= node.location.end_offset
+    # Whether every token on +line+ is part of +statement+, the def or the
+    # call wrapping it, like `private def charge`.
+    def alone?(line, statement)
+      first, final = @spans[line]
+      first >= statement.location.start_offset && final <= statement.location.end_offset
     end
 
     def digest_of(lines)
@@ -423,6 +426,8 @@ module Riptide
         statements.each do |inner|
           case inner
           when Prism::DefNode then define_method(inner, constant || owner, inner, within: within, includers: includers)
+          when ->(node) { defines_through_call?(node) }
+            inner.arguments.arguments.grep(Prism::DefNode).each { |node| define_method(node, constant || owner, inner, within: within, includers: includers) }
           when Prism::ClassNode, Prism::ModuleNode then walk_namespace(inner, owner)
           else walk_blocks(inner, owner, parent: parent, constant: constant)
           end
