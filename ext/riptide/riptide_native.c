@@ -88,9 +88,8 @@ static int installed = 0;
 #define EVENTS (RUBY_EVENT_LINE | RUBY_EVENT_CALL | RUBY_EVENT_B_CALL | RUBY_EVENT_CLASS | RUBY_EVENT_END)
 #define ENTRIES (RUBY_EVENT_CALL | RUBY_EVENT_B_CALL | RUBY_EVENT_CLASS)
 
-// What a window keeps per line: the line ran, or a method was entered
-// there. A def line runs when its file loads and the method's entry lands on
-// the same line, so they're kept apart.
+// A def line runs when its file loads, and a call to the method lands on
+// the same line, so a window marks the two apart.
 #define RAN 1
 #define ENTERED 2
 
