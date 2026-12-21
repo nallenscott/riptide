@@ -204,9 +204,10 @@ module Riptide
         when Prism::ClassNode, Prism::ModuleNode then walk_namespace(statement, nil)
         when ->(node) { defines?(node) } then defs_in(statement).each { |node| define_method(node, "Object", statement, slot: slot) }
         # A literal top-level constant is read like any other. One whose
-        # value ran code stays top-level, since that code ran at boot.
+        # value ran code stays top-level, since that code ran at boot, but
+        # methods in its block, like Struct.new's, still belong to it.
         when Prism::ConstantWriteNode
-          literal?(statement.value) ? define_constant(statement, nil, statement.name.to_s) : top(statement)
+          literal?(statement.value) ? define_constant(statement, nil, statement.name.to_s) : top(statement, constant: statement.name.to_s)
         else
           top(statement)
         end
@@ -231,10 +232,10 @@ module Riptide
       node.compact_child_nodes.each { |child| collect_statements(child) unless node.is_a?(Prism::CallNode) && child.equal?(node.block) }
     end
 
-    def top(statement)
+    def top(statement, constant: nil)
       unit = statement_unit(:top, nil, nil, statement)
       mark(lines_of(statement), unit)
-      walk_blocks(statement, nil, parent: unit)
+      walk_blocks(statement, nil, parent: unit, constant: constant)
     end
 
     # No constant read and no call into the app's code. A method called on

@@ -118,6 +118,7 @@ module Riptide
 
       assert_equal :method_body, kind(4, text)
       assert source(text).methods.key?("Report::Row#total")
+      assert source("Row = Struct.new(:a) do\n  def total = a * 2\nend\n").methods.key?("Row#total")
     end
 
     def test_top_level_statements_and_methods
