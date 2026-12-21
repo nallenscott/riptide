@@ -520,6 +520,12 @@ module Riptide
                               edits: { "test/support/label_pair.rb" => pair.sub("    2\n", "    3\n") })
     end
 
+    def test_editing_another_structs_method_with_the_same_name_skips_it
+      pairs = "LeftPair = Struct.new(:a) do\n  def r\n    1\n  end\nend\n\nRightPair = Struct.new(:a) do\n  def r\n    2\n  end\nend\n"
+      assert_skipped scenario(files: { "test/support/pairs.rb" => pairs }, test_source: "LeftPair.new(1).r",
+                              edits: { "test/support/pairs.rb" => pairs.sub("    2\n", "    3\n") })
+    end
+
     def test_a_new_concern_method_nothing_else_defines_skips_it
       assert_skipped scenario(files: { "app/auditable.rb" => "module Auditable\n  def audited? = true\nend\n", "app/card.rb" => "class Card\n  include Auditable\n  def label = \"a\"\nend\n" },
                               body: -> { Card.new.label }, edits: { "app/auditable.rb" => "module Auditable\n  def audited? = true\n\n  def brand_new_thing = 1\nend\n" })
