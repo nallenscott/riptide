@@ -52,7 +52,7 @@ Records are stored in Git refs under `refs/riptide/`. Builds fetch the history t
 
 ## Getting started
 
-Riptide currently supports Ruby 4.0, Minitest 5.26.1 or later (below 7), and Git 2.45 or later.
+Riptide currently supports Ruby 4.0 and 4.1, Minitest 5.26.1 or later (below 7), and Git 2.45 or later.
 
 Add it to your Gemfile:
 

@@ -20,7 +20,7 @@ Minitest discovers installed plugins automatically, but Riptide does nothing in 
 
 ## Requirements
 
-- **Ruby 4.0 (CRuby):** the native tracer is currently written for Ruby 4.0. The gem can install on other versions, but Riptide stays disabled unless explicitly built for that runtime.
+- **Ruby 4.0 or 4.1 (CRuby):** the native tracer is currently written for Ruby 4.0 and 4.1. The gem can install on other versions, but Riptide stays disabled unless explicitly built for that runtime.
 - **Minitest:** 5.26.1 or later, below 7.
 - **Git:** 2.45 or later.
 

@@ -603,8 +603,9 @@ module Riptide
       assert_equal 0, result[:invalidations]
     end
 
-    # YJIT would only bail out at a traced method's entry probe, so it never
-    # compiles it. The same method outside the app compiles on its first call.
+    # Compiled code can skip a line that's re-armed later, so YJIT never
+    # compiles a traced method. The same method outside the app compiles on its
+    # first call.
     def test_yjit_leaves_traced_methods_alone
       skip "this Ruby has no YJIT" unless defined?(RubyVM::YJIT)
 
