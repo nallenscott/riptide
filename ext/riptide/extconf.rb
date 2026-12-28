@@ -30,9 +30,11 @@ begin
 
   RubySource.include_dirs.each { |dir| $INCFLAGS << " -I#{dir}" }
   $CFLAGS << " -Wno-unused-function -Wno-unused-parameter"
-  # Fields the tracer reads that Ruby 4.1 renamed or moved.
+  # What the tracer uses that Ruby 4.1 renamed, moved or added.
   have_struct_member("rb_control_frame_t", "_iseq", "vm_core.h")
-  have_struct_member("struct rb_iseq_constant_body", "insns_info.positions_or_succ_index_table", "vm_core.h")
+  have_struct_member("struct rb_iseq_constant_body", "iseq_size", "vm_core.h")
+  have_struct_member("struct rb_iseq_constant_body", "jit_entry_calls", "vm_core.h")
+  have_func("rb_iseq_insn_info_at", "iseq.h")
   if checking_for("embedded targeted_hooks") { try_static_assert("__builtin_types_compatible_p(__typeof__(((rb_ractor_t *)0)->pub.targeted_hooks), st_table)", "ractor_core.h") }
     $defs.push("-DHAVE_EMBEDDED_TARGETED_HOOKS")
   end

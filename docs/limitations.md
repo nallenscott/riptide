@@ -79,7 +79,7 @@ If recorded file versions or index data are unavailable or incompatible, more te
 
 ## Ruby VM and coverage compatibility
 
-The native tracer is currently written for **CRuby 4.0**. The gem can install on other Rubies, but Riptide stays disabled unless the tracer can be built and used. `RIPTIDE_TRACER=on` attempts an unsupported build; it isn't a compatibility guarantee.
+The native tracer is currently written for **CRuby 4.0 and 4.1**. The gem can install on other Rubies, but Riptide stays disabled unless the tracer can be built and used. `RIPTIDE_TRACER=on` attempts an unsupported build; it isn't a compatibility guarantee.
 
 The tracer uses Ruby VM internals and requires headers from the exact Ruby revision used by the runtime. It can retrieve those at install time or use a local tree supplied through `RIPTIDE_RUBY_SOURCE`.
 

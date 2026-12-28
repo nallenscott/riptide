@@ -38,12 +38,10 @@
 #define FRAME_ISEQ(cfp) ((cfp)->iseq)
 #endif
 
-#ifdef HAVE_STRUCT_RB_ISEQ_CONSTANT_BODY_INSNS_INFO_POSITIONS_OR_SUCC_INDEX_TABLE
-#define INFO_POSITIONS(body) ((body)->insns_info.positions_or_succ_index_table.positions)
-#define INFO_SUCC_INDEX(body) ((body)->insns_info.positions_or_succ_index_table.succ_index_table)
+#ifdef HAVE_STRUCT_RB_ISEQ_CONSTANT_BODY_ISEQ_SIZE
+#define ISEQ_SIZE(body) ((body)->iseq_size)
 #else
-#define INFO_POSITIONS(body) ((body)->insns_info.positions)
-#define INFO_SUCC_INDEX(body) ((body)->insns_info.succ_index_table)
+#define ISEQ_SIZE(body) iseq_body_iseq_size(body)
 #endif
 
 #ifdef HAVE_EMBEDDED_TARGETED_HOOKS
@@ -314,17 +312,17 @@ record_window(VALUE relative, long line, char how)
     RSTRING_PTR(last_map)[line] |= how;
 }
 
+// The last probe before +next+.
 static long
-find_probe(const probes_t *probes, unsigned int pc)
+find_probe(const probes_t *probes, unsigned int next)
 {
     long low = 0, high = (long)probes->count - 1;
     while (low <= high) {
         long mid = (low + high) / 2;
-        if (probes->pc[mid] == pc) return mid;
-        if (probes->pc[mid] < pc) low = mid + 1;
+        if (probes->pc[mid] < next) low = mid + 1;
         else high = mid - 1;
     }
-    return -1;
+    return high;
 }
 
 static void forget_last(void);
@@ -418,10 +416,10 @@ hook(VALUE data, rb_trace_arg_t *arg)
         return;
     }
 
-    // The VM moves the pc one word past the trace instruction while hooks run.
+    // The VM moves the pc past the trace instruction while hooks run, by a word
+    // or by the whole instruction depending on the Ruby.
     VALUE *encoded = (VALUE *)ISEQ_BODY(probes->iseq)->iseq_encoded;
-    unsigned int pc = (unsigned int)(arg->cfp->pc - encoded) - 1;
-    long i = find_probe(probes, pc);
+    long i = find_probe(probes, (unsigned int)(arg->cfp->pc - encoded));
     if (i < 0) return;
 
     // An entry is on the line it starts at, the def or the block's opening.
@@ -459,7 +457,7 @@ hook(VALUE data, rb_trace_arg_t *arg)
     // A global hook on this pc, like coverage, or another hook aimed at the
     // line, like a breakpoint, needs it traced.
     if (event == RUBY_EVENT_LINE && probes->plain[i] && !(probes->iseq->aux.exec.global_trace_events & probes->events[i]) && !line_heard_elsewhere(probes, line)) {
-        VALUE *at = &encoded[pc];
+        VALUE *at = &encoded[probes->pc[i]];
         push_rearm(at, *at);
         *at = probes->plain[i];
     }
@@ -481,7 +479,10 @@ tracer_install(VALUE self)
     return Qnil;
 }
 
-// Ruby keeps the succinct index from pc to instruction info to iseq.c.
+#ifdef HAVE_RB_ISEQ_INSN_INFO_AT
+#define insn_info_at rb_iseq_insn_info_at
+#else
+// Ruby keeps its lookup from pc to instruction info to iseq.c.
 #define IMMEDIATE_TABLE_SIZE 54
 struct succ_index_table {
     uint64_t imm_part[IMMEDIATE_TABLE_SIZE / 9];
@@ -491,41 +492,27 @@ struct succ_index_table {
         uint64_t bits[512/64];
     } succ_part[FLEX_ARY_LEN];
 };
-#define imm_block_rank_get(v, i) (((int)((v) >> ((i) * 7))) & 0x7f)
 
-// Where each instruction info entry starts, worked out the way iseq.c's
-// succ_index_table_invert does it.
-static unsigned int *
-info_positions(const struct rb_iseq_constant_body *body)
+static struct iseq_insn_info_entry
+insn_info_at(const rb_iseq_t *iseq, size_t pc)
 {
-    int size = (int)body->insns_info.size;
-    unsigned int *positions = ALLOC_N(unsigned int, size);
-#if VM_INSN_INFO_TABLE_IMPL != 2
-    MEMCPY(positions, INFO_POSITIONS(body), unsigned int, size);
-#else
-    int max_pos = (int)body->iseq_size;
-    const struct succ_index_table *sd = INFO_SUCC_INDEX(body);
-    const int imm_size = (max_pos < IMMEDIATE_TABLE_SIZE ? max_pos + 8 : IMMEDIATE_TABLE_SIZE) / 9;
-    const int succ_size = (max_pos < IMMEDIATE_TABLE_SIZE ? 0 : (max_pos - IMMEDIATE_TABLE_SIZE + 511)) / 512;
-    unsigned int *p = positions;
-    int r = -1;
-    for (int j = 0; j < imm_size; j++) {
-        for (int i = 0; i < 9; i++) {
-            int nr = imm_block_rank_get(sd->imm_part[j], i);
-            if (r != nr) *p++ = j * 9 + i;
-            r = nr;
-        }
+    const struct rb_iseq_constant_body *body = ISEQ_BODY(iseq);
+    if (body->insns_info.size == 0) return (struct iseq_insn_info_entry){0};
+    if (body->insns_info.size == 1) return body->insns_info.body[0];
+
+    const struct succ_index_table *table = body->insns_info.succ_index_table;
+    int rank;
+    if (pc < IMMEDIATE_TABLE_SIZE) {
+        rank = (int)(table->imm_part[pc / 9] >> (pc % 9 * 7)) & 0x7f;
+    } else {
+        size_t bit = (pc - IMMEDIATE_TABLE_SIZE) % 512;
+        const struct succ_dict_block *block = &table->succ_part[(pc - IMMEDIATE_TABLE_SIZE) / 512];
+        int before = bit < 64 ? 0 : (int)(block->small_block_ranks >> ((bit / 64 - 1) * 9)) & 0x1ff;
+        rank = block->rank + before + __builtin_popcountll(block->bits[bit / 64] << (63 - bit % 64));
     }
-    for (int k = 0; k < succ_size; k++) {
-        for (int j = 0; j < 8; j++) {
-            for (int i = 0; i < 64; i++) {
-                if (sd->succ_part[k].bits[j] & (((uint64_t)1) << i)) *p++ = k * 512 + j * 64 + i + IMMEDIATE_TABLE_SIZE;
-            }
-        }
-    }
-#endif
-    return positions;
+    return body->insns_info.body[rank - 1];
 }
+#endif
 
 static void
 free_probes(probes_t *probes)
@@ -543,47 +530,62 @@ static probes_t *
 find_probes(const rb_iseq_t *iseq)
 {
     const struct rb_iseq_constant_body *body = ISEQ_BODY(iseq);
-    unsigned int info_size = body->insns_info.size;
-    if (info_size == 0) return NULL;
-
     probes_t *probes = ZALLOC(probes_t);
     probes->iseq = iseq;
     probes->class_body = body->type == ISEQ_TYPE_CLASS;
-    probes->pc = ALLOC_N(unsigned int, info_size);
-    probes->line = ALLOC_N(int, info_size);
-    probes->events = ALLOC_N(rb_event_flag_t, info_size);
-    probes->plain = ALLOC_N(VALUE, info_size);
-    unsigned int capacity = info_size;
+    unsigned int capacity = 0;
 
-    unsigned int *positions = info_size > 1 ? info_positions(body) : NULL;
     int had_original = ISEQ_ORIGINAL_ISEQ(iseq) != NULL;
     const VALUE *code = rb_iseq_original_iseq(iseq);
-    unsigned int entry = 0;
-    for (unsigned int pc = 0; pc < body->iseq_size; pc += rb_vm_insn_len_info[code[pc]]) {
-        while (positions && entry + 1 < info_size && positions[entry + 1] <= pc) entry++;
-        rb_event_flag_t events = body->insns_info.body[entry].events;
-        if (!(events & EVENTS)) continue;
+    for (unsigned int pc = 0; pc < ISEQ_SIZE(body); pc += rb_vm_insn_len_info[code[pc]]) {
+        struct iseq_insn_info_entry info = insn_info_at(iseq, pc);
+        if (!(info.events & EVENTS)) continue;
 
         if (probes->count == capacity) {
-            capacity *= 2;
+            capacity = capacity ? capacity * 2 : 16;
             REALLOC_N(probes->pc, unsigned int, capacity);
             REALLOC_N(probes->line, int, capacity);
             REALLOC_N(probes->events, rb_event_flag_t, capacity);
             REALLOC_N(probes->plain, VALUE, capacity);
         }
         probes->pc[probes->count] = pc;
-        probes->line[probes->count] = body->insns_info.body[entry].line_no;
-        probes->events[probes->count] = events;
+        probes->line[probes->count] = info.line_no;
+        probes->events[probes->count] = info.events;
         probes->count++;
     }
     if (!had_original) ISEQ_ORIGINAL_ISEQ_CLEAR(iseq);
-    if (positions) ruby_xfree(positions);
 
     if (probes->count == 0) {
         free_probes(probes);
         return NULL;
     }
     return probes;
+}
+
+// Keeps +iseq+ in the interpreter, since compiled code can skip a line that's
+// re-armed later. JITs compile when the call count equals a threshold, and
+// starting halfway through the counter's range leaves two billion calls or more
+// before it wraps around to one.
+static void
+keep_from_jits(const rb_iseq_t *iseq)
+{
+#if USE_YJIT || USE_ZJIT
+#ifdef HAVE_STRUCT_RB_ISEQ_CONSTANT_BODY_JIT_ENTRY_CALLS
+    struct rb_iseq_constant_body *body = ISEQ_BODY(iseq);
+    body->jit_entry_calls = ULONG_MAX / 2;
+    body->jit_exception_calls = ULONG_MAX / 2;
+#else
+    // Ruby allocates these on the first call and frees them with the iseq.
+    struct rb_iseq_jit_data *jit = iseq->aux.exec.jit_data;
+    if (!jit) {
+        jit = calloc(1, sizeof(*jit));
+        if (!jit) rb_memerror();
+        ((rb_iseq_t *)iseq)->aux.exec.jit_data = jit;
+    }
+    jit->entry_calls = UINT_MAX / 2;
+    jit->exception_calls = UINT_MAX / 2;
+#endif
+#endif
 }
 
 // Aims the hook at +iseq+, one instruction sequence of a compiled app file.
@@ -659,14 +661,7 @@ tracer_target(VALUE self, VALUE iseqw, VALUE relative)
         if (!line_only || i < entry || encoded[probes->pc[i]] == probes->plain[i]) probes->plain[i] = 0;
     }
 
-#if USE_YJIT || USE_ZJIT
-    // The interpreter hands an iseq to a JIT when its call count hits a
-    // threshold, and compiled app code would only bail out at the armed entry
-    // probe on every call. Half the counter's range, whatever its width, keeps
-    // the count far from the threshold.
-    body->jit_entry_calls = (__typeof__(body->jit_entry_calls))-1 / 2;
-    body->jit_exception_calls = (__typeof__(body->jit_exception_calls))-1 / 2;
-#endif
+    keep_from_jits(iseq);
     return Qtrue;
 }
 
