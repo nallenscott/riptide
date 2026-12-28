@@ -6,6 +6,11 @@ require "minitest/autorun"
 require "tmpdir"
 require "fileutils"
 
+# Nobody's git config reaches the tests, so things like commit signing can't
+# change how they run.
+ENV["GIT_CONFIG_NOSYSTEM"] = "1"
+ENV["GIT_CONFIG_GLOBAL"] = File::NULL
+
 # The tracer is process-wide, so the suite installs it once, rooted where
 # TracedFixture writes the source it loads. It's a git repository because
 # riptide only records files git knows about.
