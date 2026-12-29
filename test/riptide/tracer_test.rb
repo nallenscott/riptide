@@ -590,6 +590,49 @@ module Riptide
       assert_operator result[:compiled], :>, 0, "YJIT compiled the callers"
     end
 
+    # A gem returning from inside a block brings Ruby back partway into the method
+    # that called it, where YJIT can start compiling and no probe has run.
+    def test_a_tracepoint_turning_on_never_lets_yjit_hide_a_line
+      skip "this Ruby has no YJIT" unless defined?(RubyVM::YJIT)
+
+      result = in_yjit(<<~RUBY)
+        def elsewhere = nil
+        module Outside
+          def self.pass(n)
+            TracePoint.new(:call) {}.enable(target: method(:elsewhere)) { elsewhere } if n.zero?
+            [n].each { |x| return x }
+          end
+        end
+        File.write("\#{root}/early.rb", <<~APP)
+          module Early
+            def self.pick(numbers)
+              while (n = numbers.shift)
+                Outside.pass(n)
+                if n.even?
+                  parity = :even
+                else
+                  parity = :odd
+                end
+              end
+            end
+          end
+        APP
+        load "\#{root}/early.rb"
+        wipes = []
+        windows = [[1, 2, 0, 1, 2], [2, 2], [1, 1], [2, 2]].map do |numbers|
+          Riptide::Tracer.open_window
+          Early.pick(numbers)
+          lines = Riptide::Tracer.close_window.lines.fetch("early.rb")
+          wipes << RubyVM::YJIT.runtime_stats[:invalidate_everything]
+          lines
+        end
+        { windows: windows, wipes: wipes.last - wipes.first }
+      RUBY
+
+      assert_equal [[2, 3, 4, 5, 6, 8], [2, 3, 4, 5, 6], [2, 3, 4, 5, 8], [2, 3, 4, 5, 6]], result[:windows]
+      assert_equal 0, result[:wipes], "later windows leave compiled code alone"
+    end
+
     def test_loading_app_files_leaves_yjit_s_compiled_code_alone
       skip "this Ruby has no YJIT" unless defined?(RubyVM::YJIT)
 
