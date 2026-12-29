@@ -28,6 +28,7 @@
 #include "vm_core.h"
 #include "iseq.h"
 #include "ractor_core.h"
+#include "yjit.h"
 #include "ruby/debug.h"
 #include <time.h>
 
@@ -117,29 +118,80 @@ typedef struct {
     VALUE *plain;                  // the instruction untraced, or 0 for a probe that stays armed
 } probes_t;
 
-// Line probes that went off, to turn back on when the next test starts.
-static VALUE **rearm_at;
-static VALUE *rearm_word;
-static long rearm_len, rearm_cap;
+// A disarmed line probe, to rearm for the next window.
+typedef struct {
+    const rb_iseq_t *iseq;
+    VALUE *at;
+    VALUE traced;
+} disarmed_t;
+
+static disarmed_t *disarmed;
+static long disarmed_len, disarmed_cap;
+
+// Compiled code skips a line that was off when it compiled, so traced iseqs
+// stay in the interpreter. JITs compile when a count equals their threshold, so
+// start far past it.
+static void
+keep_from_jits(const rb_iseq_t *iseq)
+{
+#if USE_YJIT || USE_ZJIT
+#ifdef HAVE_STRUCT_RB_ISEQ_CONSTANT_BODY_JIT_ENTRY_CALLS
+    struct rb_iseq_constant_body *body = ISEQ_BODY(iseq);
+    body->jit_entry_calls = ULONG_MAX / 2;
+    body->jit_exception_calls = ULONG_MAX / 2;
+#else
+    // Ruby allocates these on the first call and frees them with the iseq.
+    struct rb_iseq_jit_data *jit = iseq->aux.exec.jit_data;
+    if (!jit) {
+        jit = calloc(1, sizeof(*jit));
+        if (!jit) rb_memerror();
+        ((rb_iseq_t *)iseq)->aux.exec.jit_data = jit;
+    }
+    jit->entry_calls = UINT_MAX / 2;
+    jit->exception_calls = UINT_MAX / 2;
+#endif
+#endif
+}
+
+// Whether YJIT compiled +iseq+ from partway in, past the entry that stops it.
+static int
+compiled_midway(const rb_iseq_t *iseq)
+{
+#if !USE_YJIT
+    return 0;
+#elif defined(HAVE_STRUCT_RB_ISEQ_CONSTANT_BODY_JIT_ENTRY_CALLS)
+    return ISEQ_BODY(iseq)->jit_exception != NULL;
+#else
+    const struct rb_iseq_jit_data *jit = iseq->aux.exec.jit_data;
+    return jit && jit->jit_exception;
+#endif
+}
 
 static void
-push_rearm(VALUE *at, VALUE word)
+disarm(const rb_iseq_t *iseq, VALUE *at, VALUE plain)
 {
-    if (rearm_len == rearm_cap) {
-        rearm_cap = rearm_cap ? rearm_cap * 2 : 4096;
-        REALLOC_N(rearm_at, VALUE *, rearm_cap);
-        REALLOC_N(rearm_word, VALUE, rearm_cap);
+    if (disarmed_len == disarmed_cap) {
+        disarmed_cap = disarmed_cap ? disarmed_cap * 2 : 4096;
+        REALLOC_N(disarmed, disarmed_t, disarmed_cap);
     }
-    rearm_at[rearm_len] = at;
-    rearm_word[rearm_len] = word;
-    rearm_len++;
+    disarmed[disarmed_len++] = (disarmed_t){iseq, at, *at};
+    *at = plain;
+    // Ruby zeroes the counts when a TracePoint turns on, so set them every time.
+    keep_from_jits(iseq);
 }
 
 static void
 rearm(void)
 {
-    for (long i = 0; i < rearm_len; i++) *rearm_at[i] = rearm_word[i];
-    rearm_len = 0;
+    int compiled = 0;
+    for (long i = 0; i < disarmed_len; i++) {
+        *disarmed[i].at = disarmed[i].traced;
+        compiled |= compiled_midway(disarmed[i].iseq);
+    }
+    disarmed_len = 0;
+    // A TracePoint turning on mid-window can let YJIT in while lines are off.
+    // Ruby throws away compiled code when it turns tracing on, so do the same.
+    if (compiled) rb_yjit_tracing_invalidate_all();
 }
 
 static VALUE
@@ -457,9 +509,7 @@ hook(VALUE data, rb_trace_arg_t *arg)
     // A global hook on this pc, like coverage, or another hook aimed at the
     // line, like a breakpoint, needs it traced.
     if (event == RUBY_EVENT_LINE && probes->plain[i] && !(probes->iseq->aux.exec.global_trace_events & probes->events[i]) && !line_heard_elsewhere(probes, line)) {
-        VALUE *at = &encoded[probes->pc[i]];
-        push_rearm(at, *at);
-        *at = probes->plain[i];
+        disarm(probes->iseq, &encoded[probes->pc[i]], probes->plain[i]);
     }
 }
 
@@ -560,32 +610,6 @@ find_probes(const rb_iseq_t *iseq)
         return NULL;
     }
     return probes;
-}
-
-// Keeps +iseq+ in the interpreter, since compiled code can skip a line that's
-// re-armed later. JITs compile when the call count equals a threshold, and
-// starting halfway through the counter's range leaves two billion calls or more
-// before it wraps around to one.
-static void
-keep_from_jits(const rb_iseq_t *iseq)
-{
-#if USE_YJIT || USE_ZJIT
-#ifdef HAVE_STRUCT_RB_ISEQ_CONSTANT_BODY_JIT_ENTRY_CALLS
-    struct rb_iseq_constant_body *body = ISEQ_BODY(iseq);
-    body->jit_entry_calls = ULONG_MAX / 2;
-    body->jit_exception_calls = ULONG_MAX / 2;
-#else
-    // Ruby allocates these on the first call and frees them with the iseq.
-    struct rb_iseq_jit_data *jit = iseq->aux.exec.jit_data;
-    if (!jit) {
-        jit = calloc(1, sizeof(*jit));
-        if (!jit) rb_memerror();
-        ((rb_iseq_t *)iseq)->aux.exec.jit_data = jit;
-    }
-    jit->entry_calls = UINT_MAX / 2;
-    jit->exception_calls = UINT_MAX / 2;
-#endif
-#endif
 }
 
 // Aims the hook at +iseq+, one instruction sequence of a compiled app file.
