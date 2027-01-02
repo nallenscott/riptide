@@ -25,34 +25,8 @@
 
 #ifndef RIPTIDE_UNSUPPORTED
 
-#include "vm_core.h"
-#include "iseq.h"
-#include "ractor_core.h"
-#include "yjit.h"
-#include "ruby/debug.h"
+#include "vm.h"
 #include <time.h>
-
-// Where the fields the tracer reads live on the Ruby it's built for.
-#ifdef HAVE_RB_CONTROL_FRAME_T__ISEQ
-#define FRAME_ISEQ(cfp) ((cfp)->_iseq)
-#else
-#define FRAME_ISEQ(cfp) ((cfp)->iseq)
-#endif
-
-#ifdef HAVE_STRUCT_RB_ISEQ_CONSTANT_BODY_ISEQ_SIZE
-#define ISEQ_SIZE(body) ((body)->iseq_size)
-#else
-#define ISEQ_SIZE(body) iseq_body_iseq_size(body)
-#endif
-
-#ifdef HAVE_EMBEDDED_TARGETED_HOOKS
-#define TARGETED_HOOKS(ractor) (&(ractor)->pub.targeted_hooks)
-#else
-#define TARGETED_HOOKS(ractor) ((ractor)->pub.targeted_hooks)
-#endif
-
-// Words per instruction, by opcode.
-extern const uint8_t rb_vm_insn_len_info[];
 
 static VALUE mRiptide;
 static VALUE mTracer;
@@ -92,19 +66,6 @@ static int installed = 0;
 #define RAN 1
 #define ENTERED 2
 
-// Ruby keeps this one to vm_trace.c.
-typedef struct rb_event_hook_struct {
-    rb_event_hook_flag_t hook_flags;
-    rb_event_flag_t events;
-    rb_event_hook_func_t func;
-    VALUE data;
-    struct rb_event_hook_struct *next;
-    struct {
-        rb_thread_t *th;
-        unsigned int target_line;
-    } filter;
-} hook_t;
-
 // The probes in one instruction sequence, sorted by pc.
 typedef struct {
     const rb_iseq_t *iseq;
@@ -127,45 +88,6 @@ typedef struct {
 
 static disarmed_t *disarmed;
 static long disarmed_len, disarmed_cap;
-
-// Compiled code skips a line that was off when it compiled, so traced iseqs
-// stay in the interpreter. JITs compile when a count equals their threshold, so
-// start far past it.
-static void
-keep_from_jits(const rb_iseq_t *iseq)
-{
-#if USE_YJIT || USE_ZJIT
-#ifdef HAVE_STRUCT_RB_ISEQ_CONSTANT_BODY_JIT_ENTRY_CALLS
-    struct rb_iseq_constant_body *body = ISEQ_BODY(iseq);
-    body->jit_entry_calls = ULONG_MAX / 2;
-    body->jit_exception_calls = ULONG_MAX / 2;
-#else
-    // Ruby allocates these on the first call and frees them with the iseq.
-    struct rb_iseq_jit_data *jit = iseq->aux.exec.jit_data;
-    if (!jit) {
-        jit = calloc(1, sizeof(*jit));
-        if (!jit) rb_memerror();
-        ((rb_iseq_t *)iseq)->aux.exec.jit_data = jit;
-    }
-    jit->entry_calls = UINT_MAX / 2;
-    jit->exception_calls = UINT_MAX / 2;
-#endif
-#endif
-}
-
-// Whether YJIT compiled +iseq+ from partway in, past the entry that stops it.
-static int
-compiled_midway(const rb_iseq_t *iseq)
-{
-#if !USE_YJIT
-    return 0;
-#elif defined(HAVE_STRUCT_RB_ISEQ_CONSTANT_BODY_JIT_ENTRY_CALLS)
-    return ISEQ_BODY(iseq)->jit_exception != NULL;
-#else
-    const struct rb_iseq_jit_data *jit = iseq->aux.exec.jit_data;
-    return jit && jit->jit_exception;
-#endif
-}
 
 static void
 disarm(const rb_iseq_t *iseq, VALUE *at, VALUE plain)
@@ -261,7 +183,7 @@ body_open(VALUE stack, rb_trace_arg_t *arg)
     if (frame_depth(arg) < depth) return 0;
 
     const rb_control_frame_t *cfp = RUBY_VM_END_CONTROL_FRAME(arg->ec) - depth;
-    return (VALUE)FRAME_ISEQ(cfp) == rb_ary_entry(stack, -1);
+    return (VALUE)frame_iseq(cfp) == rb_ary_entry(stack, -1);
 }
 
 // The thread's class bodies, without the ones it left with no end event.
@@ -300,7 +222,7 @@ on_class(VALUE klass, VALUE relative, rb_trace_arg_t *arg)
     VALUE stack = current_stack(1);
     rb_ary_push(stack, klass);
     rb_ary_push(stack, LONG2FIX(frame_depth(arg)));
-    rb_ary_push(stack, (VALUE)FRAME_ISEQ(arg->cfp));
+    rb_ary_push(stack, (VALUE)frame_iseq(arg->cfp));
     loading++;
 
     if (RB_TYPE_P(klass, T_CLASS) && FL_TEST(klass, FL_SINGLETON)) {
@@ -468,8 +390,7 @@ hook(VALUE data, rb_trace_arg_t *arg)
         return;
     }
 
-    // The VM moves the pc past the trace instruction while hooks run, by a word
-    // or by the whole instruction depending on the Ruby.
+    // The VM has moved the pc past the trace instruction by the time hooks run.
     VALUE *encoded = (VALUE *)ISEQ_BODY(probes->iseq)->iseq_encoded;
     long i = find_probe(probes, (unsigned int)(arg->cfp->pc - encoded));
     if (i < 0) return;
@@ -513,12 +434,6 @@ hook(VALUE data, rb_trace_arg_t *arg)
     }
 }
 
-static rb_ractor_t *
-current_ractor(void)
-{
-    return ((rb_thread_t *)RTYPEDDATA_GET_DATA(rb_thread_current()))->ractor;
-}
-
 static VALUE
 tracer_install(VALUE self)
 {
@@ -528,41 +443,6 @@ tracer_install(VALUE self)
     installed = 1;
     return Qnil;
 }
-
-#ifdef HAVE_RB_ISEQ_INSN_INFO_AT
-#define insn_info_at rb_iseq_insn_info_at
-#else
-// Ruby keeps its lookup from pc to instruction info to iseq.c.
-#define IMMEDIATE_TABLE_SIZE 54
-struct succ_index_table {
-    uint64_t imm_part[IMMEDIATE_TABLE_SIZE / 9];
-    struct succ_dict_block {
-        unsigned int rank;
-        uint64_t small_block_ranks;
-        uint64_t bits[512/64];
-    } succ_part[FLEX_ARY_LEN];
-};
-
-static struct iseq_insn_info_entry
-insn_info_at(const rb_iseq_t *iseq, size_t pc)
-{
-    const struct rb_iseq_constant_body *body = ISEQ_BODY(iseq);
-    if (body->insns_info.size == 0) return (struct iseq_insn_info_entry){0};
-    if (body->insns_info.size == 1) return body->insns_info.body[0];
-
-    const struct succ_index_table *table = body->insns_info.succ_index_table;
-    int rank;
-    if (pc < IMMEDIATE_TABLE_SIZE) {
-        rank = (int)(table->imm_part[pc / 9] >> (pc % 9 * 7)) & 0x7f;
-    } else {
-        size_t bit = (pc - IMMEDIATE_TABLE_SIZE) % 512;
-        const struct succ_dict_block *block = &table->succ_part[(pc - IMMEDIATE_TABLE_SIZE) / 512];
-        int before = bit < 64 ? 0 : (int)(block->small_block_ranks >> ((bit / 64 - 1) * 9)) & 0x1ff;
-        rank = block->rank + before + __builtin_popcountll(block->bits[bit / 64] << (63 - bit % 64));
-    }
-    return body->insns_info.body[rank - 1];
-}
-#endif
 
 static void
 free_probes(probes_t *probes)
@@ -587,7 +467,7 @@ find_probes(const rb_iseq_t *iseq)
 
     int had_original = ISEQ_ORIGINAL_ISEQ(iseq) != NULL;
     const VALUE *code = rb_iseq_original_iseq(iseq);
-    for (unsigned int pc = 0; pc < ISEQ_SIZE(body); pc += rb_vm_insn_len_info[code[pc]]) {
+    for (unsigned int pc = 0; pc < code_size(iseq); pc += rb_vm_insn_len_info[code[pc]]) {
         struct iseq_insn_info_entry info = insn_info_at(iseq, pc);
         if (!(info.events & EVENTS)) continue;
 
@@ -621,14 +501,9 @@ tracer_target(VALUE self, VALUE iseqw, VALUE relative)
     const rb_iseq_t *iseq = rb_iseqw_to_iseq(iseqw);
     rb_iseq_t *mutable_iseq = (rb_iseq_t *)iseq;
     struct rb_iseq_constant_body *body = (struct rb_iseq_constant_body *)ISEQ_BODY(iseq);
-    rb_ractor_t *ractor = current_ractor();
-    st_data_t existing;
-    rb_hook_list_t *list = NULL;
-    if (st_lookup(TARGETED_HOOKS(ractor), (st_data_t)iseq, &existing)) {
-        list = (rb_hook_list_t *)existing;
-        for (hook_t *h = (hook_t *)list->hooks; h; h = h->next) {
-            if (h->func == (rb_event_hook_func_t)hook) return Qfalse;
-        }
+    const rb_hook_list_t *list = hooks_on(iseq);
+    for (const hook_t *h = list ? list->hooks : NULL; h; h = h->next) {
+        if (h->func == (rb_event_hook_func_t)hook) return Qfalse;
     }
 
     probes_t *probes = find_probes(iseq);
@@ -651,16 +526,7 @@ tracer_target(VALUE self, VALUE iseqw, VALUE relative)
     h->func = (rb_event_hook_func_t)hook;
     // A fixnum, so the GC marking the hook list leaves the pointer alone.
     h->data = (VALUE)probes | RUBY_FIXNUM_FLAG;
-    if (!list) {
-        list = ZALLOC(rb_hook_list_t);
-        list->type = hook_list_type_targeted_iseq;
-        st_insert(TARGETED_HOOKS(ractor), (st_data_t)iseq, (st_data_t)list);
-    }
-    probes->hooks = list;
-    h->next = (hook_t *)list->hooks;
-    list->hooks = (struct rb_event_hook_struct *)h;
-    list->events |= EVENTS;
-    mutable_iseq->aux.exec.local_hooks_cnt++;
+    probes->hooks = add_hook(iseq, h);
 
     // Tracing the iseq for events beyond the global ones picks up the hook
     // list's events too. Going through a TracePoint instead would throw away
