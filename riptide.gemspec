@@ -17,9 +17,8 @@ Gem::Specification.new do |spec|
     "bug_tracker_uri" => "https://github.com/nallenscott/riptide/issues"
   }
 
-  # Installs on any Ruby from 4.0 up, with the tracer on for the minors in
-  # TRACED_RUBIES.
-  spec.required_ruby_version = ">= 4.0"
+  # Installs on newer Rubies than the tracer is written for, and stays off there.
+  spec.required_ruby_version = ">= #{Riptide::TRACED_RUBIES.first}"
 
   spec.files = Dir["lib/**/*.rb", "ext/**/*.{rb,c,h}", "exe/*"] + %w[riptide.gemspec README.md LICENSE.txt CHANGELOG.md]
   spec.bindir = "exe"

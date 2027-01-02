@@ -155,7 +155,7 @@ module Riptide
     def configure(dir, source)
       ext = File.join(dir, "ext/riptide")
       FileUtils.mkdir_p([ext, File.join(dir, "lib/riptide"), File.join(dir, "build")])
-      FileUtils.cp(Dir[File.join(EXT, "*.{c,rb}")], ext)
+      FileUtils.cp(Dir[File.join(EXT, "*.{c,h,rb}")], ext)
       FileUtils.cp(File.expand_path("../../lib/riptide/version.rb", __dir__), File.join(dir, "lib/riptide"))
       yield File.join(ext, "riptide_native.c") if block_given?
       env = { "RIPTIDE_RUBY_SOURCE" => source, "RIPTIDE_TRACER" => "on" }
