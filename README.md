@@ -58,7 +58,7 @@ Add it to your Gemfile:
 
 ```ruby
 group :test do
-  gem "riptide", git: "https://github.com/nallenscott/riptide"
+  gem "riptide"
 end
 ```
 
